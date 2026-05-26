@@ -1,0 +1,294 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>GLB Vehicle Damage Marker Debug</title>
+  <style>
+    body { margin:0; font-family:Arial,sans-serif; background:#020617; color:#e5e7eb; overflow:hidden; }
+    #app { display:grid; grid-template-columns:1fr 360px; height:100vh; }
+    #viewer { position:relative; background:radial-gradient(circle,#1e3a8a 0%,#020617 70%); }
+    #panel { padding:18px; background:#0f172a; overflow:auto; border-left:1px solid #334155; }
+    select, textarea, button { width:100%; padding:10px; margin-top:8px; border-radius:8px; background:#020617; color:white; border:1px solid #475569; }
+    button { background:#2563eb; cursor:pointer; font-weight:bold; }
+    button.secondary { background:transparent; }
+    #status { position:absolute; left:16px; top:16px; max-width:720px; padding:12px; border-radius:12px; background:rgba(15,23,42,.9); line-height:1.45; font-size:13px; }
+    #selected { padding:12px; background:#172554; border:1px solid #2563eb; border-radius:12px; margin:14px 0; font-size:13px; line-height:1.5; }
+    .card { padding:10px; background:#020617; border:1px solid #334155; border-radius:10px; margin-top:8px; font-size:13px; line-height:1.4; }
+    code { color:#bfdbfe; }
+  </style>
+</head>
+<body>
+<div id="app">
+  <main id="viewer">
+    <div id="status">
+      Status: starting...<br>
+      Open this using <code>http://localhost:8000/index.html</code>, not <code>file:///</code>.
+    </div>
+  </main>
+  <aside id="panel">
+    <h2>GLB Damage Marker</h2>
+    <p>This version uses normal GLB paths: <code>./models/suv.glb</code>.</p>
+
+    <label>Vehicle Model</label>
+    <select id="vehicle">
+      <option value="suv">SUV</option>
+      <option value="sedan">Sedan</option>
+      <option value="hatchback">Hatchback</option>
+      <option value="van">Van / MUV</option>
+      <option value="pickup">Pickup</option>
+    </select>
+
+    <div id="selected">Selected Part: None</div>
+
+    <label>Damage Type</label>
+    <select id="damageType">
+      <option>Scratch</option><option>Dent</option><option>Paint Damage</option><option>Broken Part</option>
+    </select>
+
+    <label>Severity</label>
+    <select id="severity">
+      <option>Minor</option><option>Medium</option><option>Major</option>
+    </select>
+
+    <label>Description</label>
+    <textarea id="description" placeholder="Damage notes"></textarea>
+
+    <button id="addDamage">Add Damage Marker</button>
+    <button class="secondary" id="sendToFlutter">Console / Flutter Payload</button>
+    <button class="secondary" id="clear">Clear</button>
+
+    <h3>Damage List</h3>
+    <div id="list"></div>
+  </aside>
+</div>
+
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdnjs.cloudflare.com/ajax/libs/three.js/0.165.0/three.module.js",
+    "three/addons/": "https://unpkg.com/three@0.165.0/examples/jsm/"
+  }
+}
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+
+const MODEL_URLS = {
+  suv: './models/suv.glb',
+  sedan: './models/sedan.glb',
+  hatchback: './models/hatchback.glb',
+  van: './models/van.glb',
+  pickup: './models/pickup.glb'
+};
+
+const viewer = document.getElementById('viewer');
+const statusEl = document.getElementById('status');
+const selectedEl = document.getElementById('selected');
+const listEl = document.getElementById('list');
+const vehicleSelect = document.getElementById('vehicle');
+
+function setStatus(msg) { statusEl.innerHTML = msg; }
+function pretty(name) { return (name || 'unknown_part').replaceAll('_',' ').replace(/\b\w/g, c => c.toUpperCase()); }
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(45, viewer.clientWidth / viewer.clientHeight, 0.1, 100);
+camera.position.set(6,4,7);
+
+const renderer = new THREE.WebGLRenderer({ antialias:true, alpha:true });
+renderer.setSize(viewer.clientWidth, viewer.clientHeight);
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+viewer.appendChild(renderer.domElement);
+
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+controls.target.set(0, .7, 0);
+
+scene.add(new THREE.AmbientLight(0xffffff, 1.3));
+const light = new THREE.DirectionalLight(0xffffff, 2.5);
+light.position.set(5,8,6);
+scene.add(light);
+
+const floor = new THREE.Mesh(
+  new THREE.CircleGeometry(6, 96),
+  new THREE.MeshStandardMaterial({ color:0x111827, roughness:.9 })
+);
+floor.rotation.x = -Math.PI/2;
+floor.position.y = -.48;
+scene.add(floor);
+
+let root = null;
+let meshes = [];
+let selectedMesh = null;
+let selectedPoint = null;
+const markerGroups = [];
+const damages = [];
+const loader = new GLTFLoader();
+
+async function checkModelExists(url) {
+  const res = await fetch(url, { method: 'HEAD' });
+  return { ok: res.ok, status: res.status, type: res.headers.get('content-type') };
+}
+
+async function loadVehicle(type) {
+  const url = MODEL_URLS[type];
+  setStatus(`Checking model path: <code>${url}</code> ...`);
+
+  try {
+    const check = await checkModelExists(url);
+    if (!check.ok) {
+      setStatus(`❌ Model file not found: <code>${url}</code><br>Status: ${check.status}<br>Check folder structure.`);
+      return;
+    }
+  } catch (e) {
+    setStatus(`❌ Cannot fetch model path: <code>${url}</code><br>${e.message}<br>Use local server, not file:///`);
+    return;
+  }
+
+  if (root) scene.remove(root);
+  meshes = [];
+  selectedMesh = null;
+  selectedPoint = null;
+  selectedEl.innerHTML = 'Selected Part: None';
+  clearMarkers();
+
+  setStatus(`Loading GLB: <code>${url}</code> ...`);
+
+  loader.load(url, (gltf) => {
+    root = gltf.scene;
+    root.traverse((obj) => {
+      if (obj.isMesh) {
+        obj.userData.partName = obj.name || obj.parent?.name || 'vehicle_part';
+        meshes.push(obj);
+      }
+    });
+    scene.add(root);
+    setStatus(`✅ Loaded GLB: <code>${url}</code><br>Selectable meshes: ${meshes.length}`);
+  }, undefined, (err) => {
+    console.error('GLB load error:', err);
+    setStatus(`❌ GLTFLoader failed for <code>${url}</code><br>Open browser console for full error.`);
+  });
+}
+
+const raycaster = new THREE.Raycaster();
+const pointer = new THREE.Vector2();
+
+renderer.domElement.addEventListener('pointerdown', (event) => {
+  const rect = renderer.domElement.getBoundingClientRect();
+  pointer.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
+  pointer.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
+
+  raycaster.setFromCamera(pointer, camera);
+  const hits = raycaster.intersectObjects(meshes, true);
+
+  if (hits.length) {
+    selectedMesh = hits[0].object;
+    selectedPoint = hits[0].point.clone();
+    selectedEl.innerHTML = `Selected Part: <strong>${pretty(selectedMesh.userData.partName)}</strong><br>
+      Mesh: <code>${selectedMesh.name || 'unnamed'}</code><br>
+      Position: ${selectedPoint.x.toFixed(2)}, ${selectedPoint.y.toFixed(2)}, ${selectedPoint.z.toFixed(2)}`;
+  }
+});
+
+function addMarker(pos) {
+  const g = new THREE.Group();
+  g.position.copy(pos);
+  const dot = new THREE.Mesh(
+    new THREE.SphereGeometry(.08, 24, 24),
+    new THREE.MeshStandardMaterial({ color:0xef4444, emissive:0x7f1d1d, emissiveIntensity:.8 })
+  );
+  const ring = new THREE.Mesh(
+    new THREE.TorusGeometry(.14, .016, 12, 32),
+    new THREE.MeshStandardMaterial({ color:0xfca5a5 })
+  );
+  ring.rotation.x = Math.PI/2;
+  g.add(dot, ring);
+  scene.add(g);
+  markerGroups.push(g);
+}
+
+function clearMarkers() {
+  markerGroups.forEach(m => scene.remove(m));
+  markerGroups.length = 0;
+}
+
+function renderList() {
+  if (!damages.length) {
+    listEl.innerHTML = '<p style="color:#64748b">No damage added.</p>';
+    return;
+  }
+  listEl.innerHTML = damages.map((d,i) => `<div class="card">
+    <strong>#${i+1} ${pretty(d.partName)}</strong><br>
+    Vehicle: ${d.vehicle}<br>Type: ${d.damageType}<br>Severity: ${d.severity}<br>
+    ${d.description || 'No description'}<br>
+    Position: ${d.position.x}, ${d.position.y}, ${d.position.z}
+  </div>`).join('');
+}
+
+document.getElementById('addDamage').onclick = () => {
+  if (!selectedMesh || !selectedPoint) {
+    setStatus('❌ Click a vehicle mesh first.');
+    return;
+  }
+  const item = {
+    vehicle: vehicleSelect.value,
+    partName: selectedMesh.userData.partName,
+    meshName: selectedMesh.name,
+    damageType: document.getElementById('damageType').value,
+    severity: document.getElementById('severity').value,
+    description: document.getElementById('description').value.trim(),
+    position: {
+      x: Number(selectedPoint.x.toFixed(3)),
+      y: Number(selectedPoint.y.toFixed(3)),
+      z: Number(selectedPoint.z.toFixed(3))
+    }
+  };
+  damages.push(item);
+  addMarker(selectedPoint);
+  renderList();
+  document.getElementById('description').value = '';
+  setStatus('✅ Damage marker added.');
+};
+
+document.getElementById('sendToFlutter').onclick = () => {
+  const payload = { action:'damage_items_updated', damageItems: damages };
+  console.log('Flutter payload:', payload);
+  if (window.FlutterDamageChannel) {
+    window.FlutterDamageChannel.postMessage(JSON.stringify(payload));
+  }
+  setStatus('✅ Payload printed in console / sent to FlutterDamageChannel if available.');
+};
+
+document.getElementById('clear').onclick = () => {
+  clearMarkers();
+  damages.length = 0;
+  renderList();
+  selectedMesh = null;
+  selectedPoint = null;
+  selectedEl.innerHTML = 'Selected Part: None';
+};
+
+vehicleSelect.onchange = () => loadVehicle(vehicleSelect.value);
+
+window.addEventListener('resize', () => {
+  camera.aspect = viewer.clientWidth / viewer.clientHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(viewer.clientWidth, viewer.clientHeight);
+});
+
+function animate() {
+  controls.update();
+  markerGroups.forEach(m => m.lookAt(camera.position));
+  renderer.render(scene, camera);
+  requestAnimationFrame(animate);
+}
+
+renderList();
+loadVehicle('suv');
+animate();
+</script>
+</body>
+</html>
